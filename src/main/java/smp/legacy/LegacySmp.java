@@ -4,6 +4,7 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonElement;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
+import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import com.mojang.serialization.JsonOps;
 import net.fabricmc.api.ModInitializer;
@@ -18,6 +19,7 @@ import net.minecraft.commands.Commands;
 import net.minecraft.commands.arguments.EntityArgument;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
@@ -26,11 +28,24 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.Filterable;
 import net.minecraft.util.Prediction;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.inventory.CraftingMenu;
+import net.minecraft.world.inventory.InventoryMenu;
+import net.minecraft.world.item.BlockItem;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.item.component.CustomData;
 import net.minecraft.world.item.component.ItemLore;
 import net.minecraft.world.item.component.WrittenBookContent;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.FenceBlock;
+import net.minecraft.world.level.block.IronBarsBlock;
+import net.minecraft.world.level.block.SlabBlock;
+import net.minecraft.world.level.block.StairBlock;
+import net.minecraft.world.level.block.WallBlock;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+import net.minecraft.world.level.block.state.properties.SlabType;
 import net.minecraft.world.level.storage.LevelResource;
 
 import java.io.IOException;
@@ -40,8 +55,12 @@ import java.nio.file.StandardCopyOption;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 
@@ -53,11 +72,24 @@ public class LegacySmp implements ModInitializer {
     static class Quest { int id; String owner, ownerName; JsonElement reward, wanted; }
     static class Parcel { int id; String from, fromName, to, toName, courier; JsonElement item, pay; }
     static class Claim { String dimension; int x, y, z; long lastSeen; }
+    static class Part { int x, y, z; JsonElement state; }
+    static class Blueprint {
+        int id, sales;
+        String owner, ownerName, name;
+        JsonElement price;
+        List<Part> parts = new ArrayList<>();
+        Set<String> buyers = new HashSet<>();
+    }
+    private final Map<String, BlockPos> pos1 = new HashMap<>();
+    private final Map<String, BlockPos> pos2 = new HashMap<>();
+
     static class Data {
+        List<Blueprint> blueprints = new ArrayList<>();
         int nextId = 1;
         List<Quest> quests = new ArrayList<>();
         List<Parcel> parcels = new ArrayList<>();
         List<String> history = new ArrayList<>();
+        Set<String> names = new HashSet<>();
         Map<String, Claim> claims = new HashMap<>();
         Map<String, List<JsonElement>> waiting = new HashMap<>();
     }
@@ -88,7 +120,7 @@ public class LegacySmp implements ModInitializer {
         // Item history: first use of a tool, and great kills
         PlayerBlockBreakEvents.AFTER.register((level, player, pos, state, blockEntity) -> {
             ItemStack tool = player.getMainHandItem();
-            if (tool.isDamageableItem() && tool.getOrDefault(DataComponents.LORE, ItemLore.EMPTY).lines().isEmpty()) {
+            if (tool.isDamageableItem() && !hasLore(tool, "First used by ")) {
                 addLore(tool, "First used by " + player.getName().getString());
             }
         });
@@ -110,6 +142,8 @@ public class LegacySmp implements ModInitializer {
 
         ServerTickEvents.END_SERVER_TICK.register(s -> {
             if (++ticks % 1200 == 0) decay();
+            s.getPlayerList().getPlayers().forEach(this::stampCrafted);
+            if (ticks % 20 == 0) s.getPlayerList().getPlayers().forEach(this::checkNames);
         });
 
         CommandRegistrationCallback.EVENT.register((dispatcher, registry, environment) -> {
@@ -131,6 +165,23 @@ public class LegacySmp implements ModInitializer {
                     .executes(c -> deliverMail(player(c.getSource()), IntegerArgumentType.getInteger(c, "id")))))
                 .then(Commands.literal("drop").then(Commands.argument("id", IntegerArgumentType.integer(1))
                     .executes(c -> dropMail(player(c.getSource()), IntegerArgumentType.getInteger(c, "id"))))));
+
+            dispatcher.register(Commands.literal("blueprint")
+                .then(Commands.literal("pos1").executes(c -> corner(player(c.getSource()), pos1, 1)))
+                .then(Commands.literal("pos2").executes(c -> corner(player(c.getSource()), pos2, 2)))
+                .then(Commands.literal("save").then(Commands.argument("name", StringArgumentType.greedyString())
+                    .executes(c -> saveBlueprint(player(c.getSource()), StringArgumentType.getString(c, "name")))))
+                .then(Commands.literal("shop").executes(c -> shop(player(c.getSource()))))
+                .then(Commands.literal("info").then(Commands.argument("id", IntegerArgumentType.integer(1))
+                    .executes(c -> blueprintInfo(player(c.getSource()), IntegerArgumentType.getInteger(c, "id")))))
+                .then(Commands.literal("buy").then(Commands.argument("id", IntegerArgumentType.integer(1))
+                    .executes(c -> buyBlueprint(player(c.getSource()), IntegerArgumentType.getInteger(c, "id")))))
+                .then(Commands.literal("preview").then(Commands.argument("id", IntegerArgumentType.integer(1))
+                    .executes(c -> previewBlueprint(player(c.getSource()), IntegerArgumentType.getInteger(c, "id")))))
+                .then(Commands.literal("paste").then(Commands.argument("id", IntegerArgumentType.integer(1))
+                    .executes(c -> pasteBlueprint(player(c.getSource()), IntegerArgumentType.getInteger(c, "id")))))
+                .then(Commands.literal("remove").then(Commands.argument("id", IntegerArgumentType.integer(1))
+                    .executes(c -> removeBlueprint(player(c.getSource()), IntegerArgumentType.getInteger(c, "id"))))));
 
             dispatcher.register(Commands.literal("chronicle").executes(c -> chronicle(player(c.getSource()))));
             dispatcher.register(Commands.literal("homestead").executes(c -> claim(player(c.getSource()))));
@@ -320,6 +371,207 @@ public class LegacySmp implements ModInitializer {
                 }
             }
         });
+    }
+
+    // Unique names: the first item seen with a name keeps it, capitals ignored
+    private void checkNames(ServerPlayer p) {
+        var inv = p.getInventory();
+        for (int i = 0; i < inv.getContainerSize(); i++) {
+            ItemStack stack = inv.getItem(i);
+            Component custom = stack.get(DataComponents.CUSTOM_NAME);
+            if (custom == null) continue;
+            String name = custom.getString().trim().toLowerCase(Locale.ROOT);
+            String mark = stack.getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY)
+                .copyTag().getStringOr("legacy_smp_name", "");
+            if (mark.equals(name)) continue;
+            if (data.names.add(name)) {
+                CustomData.update(DataComponents.CUSTOM_DATA, stack, tag -> tag.putString("legacy_smp_name", name));
+                save();
+            } else {
+                stack.remove(DataComponents.CUSTOM_NAME);
+                say(p, "The name \"" + custom.getString() + "\" is already taken.");
+            }
+        }
+    }
+
+    // Stamps tools, weapons and armor while they sit in the crafting result slot
+    private void stampCrafted(ServerPlayer p) {
+        var menu = p.containerMenu;
+        if (!(menu instanceof CraftingMenu || menu instanceof InventoryMenu)) return;
+        ItemStack result = menu.getSlot(0).getItem();
+        if (result.isEmpty() || !result.isDamageableItem() || hasLore(result, "Forged by ")) return;
+        addLore(result, "Forged by " + p.getName().getString() + " since " + LocalDate.now());
+    }
+
+    private static boolean hasLore(ItemStack stack, String start) {
+        return stack.getOrDefault(DataComponents.LORE, ItemLore.EMPTY).lines().stream()
+            .anyMatch(line -> line.getString().startsWith(start));
+    }
+
+    // Blueprint shop
+    private int corner(ServerPlayer p, Map<String, BlockPos> corners, int number) {
+        corners.put(id(p), p.blockPosition());
+        return say(p, "Corner " + number + " set at your feet.");
+    }
+
+    // Only simple building blocks, so nothing can be duplicated by pasting
+    private static boolean allowed(ServerLevel level, BlockPos pos, BlockState state) {
+        if (state.isAir() || state.hasBlockEntity() || !state.getFluidState().isEmpty()) return false;
+        if (state.is(Blocks.RESPAWN_ANCHOR)) return false;
+        if (!(state.getBlock().asItem() instanceof BlockItem item) || item.getBlock() != state.getBlock()) return false;
+        var block = state.getBlock();
+        return block instanceof SlabBlock || block instanceof StairBlock || block instanceof FenceBlock
+            || block instanceof WallBlock || block instanceof IronBarsBlock || state.isCollisionShapeFullBlock(level, pos);
+    }
+
+    private int saveBlueprint(ServerPlayer p, String name) {
+        BlockPos a = pos1.get(id(p)), b = pos2.get(id(p));
+        if (a == null || b == null) return say(p, "Use /blueprint pos1 and /blueprint pos2 first.");
+        ItemStack price = p.getMainHandItem();
+        if (price.isEmpty()) return say(p, "Hold the price in your main hand, for example 5 diamonds.");
+        BlockPos min = new BlockPos(Math.min(a.getX(), b.getX()), Math.min(a.getY(), b.getY()), Math.min(a.getZ(), b.getZ()));
+        long sx = Math.abs(a.getX() - b.getX()) + 1L, sy = Math.abs(a.getY() - b.getY()) + 1L, sz = Math.abs(a.getZ() - b.getZ()) + 1L;
+        if (sx > 32 || sy > 32 || sz > 32 || sx * sy * sz > 4096) return say(p, "Too big. The limit is 4096 blocks and 32 per side.");
+        ServerLevel level = (ServerLevel) p.level();
+        Blueprint bp = new Blueprint();
+        for (int x = 0; x < sx; x++)
+            for (int y = 0; y < sy; y++)
+                for (int z = 0; z < sz; z++) {
+                    BlockPos pos = min.offset(x, y, z);
+                    if (!level.hasChunkAt(pos)) return say(p, "Stand closer to the whole build.");
+                    BlockState state = level.getBlockState(pos);
+                    if (!allowed(level, pos, state)) continue;
+                    Part part = new Part();
+                    part.x = x; part.y = y; part.z = z;
+                    part.state = BlockState.CODEC.encodeStart(JsonOps.INSTANCE, state).getOrThrow();
+                    bp.parts.add(part);
+                }
+        if (bp.parts.isEmpty()) return say(p, "There is nothing there that can be saved.");
+        bp.id = data.nextId++;
+        bp.owner = id(p);
+        bp.ownerName = p.getName().getString();
+        bp.name = name;
+        bp.price = encode(price);
+        data.blueprints.add(bp);
+        save();
+        return say(p, "Blueprint #" + bp.id + " is in the shop with " + bp.parts.size() + " blocks.");
+    }
+
+    private Blueprint blueprint(int blueprintId) {
+        return data.blueprints.stream().filter(x -> x.id == blueprintId).findFirst().orElse(null);
+    }
+
+    private static boolean owns(ServerPlayer p, Blueprint bp) {
+        return bp.owner.equals(id(p)) || bp.buyers.contains(id(p));
+    }
+
+    private int shop(ServerPlayer p) {
+        if (data.blueprints.isEmpty()) return say(p, "The blueprint shop is empty.");
+        data.blueprints.stream().sorted((a, b) -> b.sales - a.sales).forEach(bp ->
+            say(p, "#" + bp.id + " " + bp.name + " by " + bp.ownerName + " for " + describe(decode(bp.price))
+                + " (" + bp.sales + " sold)" + (owns(p, bp) ? " [yours]" : "")));
+        return 1;
+    }
+
+    private static BlockState stateOf(Part part) {
+        return BlockState.CODEC.parse(JsonOps.INSTANCE, part.state).getOrThrow();
+    }
+
+    private static Map<Item, Integer> materials(Blueprint bp) {
+        Map<Item, Integer> needed = new LinkedHashMap<>();
+        for (Part part : bp.parts) {
+            BlockState state = stateOf(part);
+            boolean twoSlabs = state.hasProperty(BlockStateProperties.SLAB_TYPE)
+                && state.getValue(BlockStateProperties.SLAB_TYPE) == SlabType.DOUBLE;
+            needed.merge(state.getBlock().asItem(), twoSlabs ? 2 : 1, Integer::sum);
+        }
+        return needed;
+    }
+
+    private static int count(ServerPlayer p, ItemStack sample) {
+        var inv = p.getInventory();
+        int have = 0;
+        for (int i = 0; i < inv.getContainerSize(); i++)
+            if (ItemStack.isSameItemSameComponents(inv.getItem(i), sample)) have += inv.getItem(i).getCount();
+        return have;
+    }
+
+    private static void take(ServerPlayer p, ItemStack sample, int amount) {
+        var inv = p.getInventory();
+        for (int i = 0; i < inv.getContainerSize() && amount > 0; i++) {
+            ItemStack stack = inv.getItem(i);
+            if (!ItemStack.isSameItemSameComponents(stack, sample)) continue;
+            int n = Math.min(amount, stack.getCount());
+            stack.shrink(n);
+            amount -= n;
+        }
+    }
+
+    private int blueprintInfo(ServerPlayer p, int blueprintId) {
+        Blueprint bp = blueprint(blueprintId);
+        if (bp == null) return say(p, "No such blueprint.");
+        say(p, bp.name + " needs:");
+        materials(bp).forEach((item, amount) -> {
+            ItemStack sample = new ItemStack(item);
+            say(p, amount + " " + sample.getHoverName().getString() + " (you have " + count(p, sample) + ")");
+        });
+        return 1;
+    }
+
+    private int buyBlueprint(ServerPlayer p, int blueprintId) {
+        Blueprint bp = blueprint(blueprintId);
+        if (bp == null) return say(p, "No such blueprint.");
+        if (owns(p, bp)) return say(p, "You already have it.");
+        ItemStack price = decode(bp.price);
+        if (count(p, price) < price.getCount()) return say(p, "You need " + describe(price) + ".");
+        take(p, price, price.getCount());
+        bp.buyers.add(id(p));
+        bp.sales++;
+        deliver(bp.owner, price);
+        save();
+        return say(p, "Bought. Use /blueprint preview " + bp.id + " to see where it goes.");
+    }
+
+    private int previewBlueprint(ServerPlayer p, int blueprintId) {
+        Blueprint bp = blueprint(blueprintId);
+        if (bp == null) return say(p, "No such blueprint.");
+        ServerLevel level = (ServerLevel) p.level();
+        BlockPos origin = p.blockPosition().offset(1, 0, 1);
+        for (Part part : bp.parts) {
+            BlockPos pos = origin.offset(part.x, part.y, part.z);
+            level.sendParticles(ParticleTypes.HAPPY_VILLAGER, pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5, 1, 0, 0, 0, 0);
+        }
+        return say(p, "The sparkles show where it will be built.");
+    }
+
+    private int pasteBlueprint(ServerPlayer p, int blueprintId) {
+        Blueprint bp = blueprint(blueprintId);
+        if (bp == null) return say(p, "No such blueprint.");
+        if (!owns(p, bp)) return say(p, "Buy it first with /blueprint buy " + bp.id);
+        if (!p.getAbilities().mayBuild) return say(p, "You cannot build here.");
+        ServerLevel level = (ServerLevel) p.level();
+        BlockPos origin = p.blockPosition().offset(1, 0, 1);
+        for (Part part : bp.parts) {
+            BlockPos pos = origin.offset(part.x, part.y, part.z);
+            if (!level.hasChunkAt(pos) || !level.getBlockState(pos).canBeReplaced())
+                return say(p, "Something is in the way. Find a clear spot.");
+        }
+        Map<Item, Integer> needed = materials(bp);
+        for (var entry : needed.entrySet())
+            if (count(p, new ItemStack(entry.getKey())) < entry.getValue())
+                return say(p, "Not enough materials. Check /blueprint info " + bp.id);
+        needed.forEach((item, amount) -> take(p, new ItemStack(item), amount));
+        for (Part part : bp.parts)
+            level.setBlock(origin.offset(part.x, part.y, part.z), stateOf(part), 2 | 16);
+        return say(p, "Built " + bp.name + ".");
+    }
+
+    private int removeBlueprint(ServerPlayer p, int blueprintId) {
+        Blueprint bp = blueprint(blueprintId);
+        if (bp == null || !bp.owner.equals(id(p))) return say(p, "That is not your blueprint.");
+        data.blueprints.remove(bp);
+        save();
+        return say(p, "Removed from the shop.");
     }
 
     // Helpers
