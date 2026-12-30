@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "legacy_smp",
+  "version": "0.1.0",
+  "name": "Legacy SMP",
+  "description": "Item history, quests, mail, ruins and a world chronicle. Server side only.",
+  "license": "MIT",
+  "environment": "*",
+  "entrypoints": { "main": ["smp.legacy.LegacySmp"] },
+  "depends": { "fabricloader": ">=0.20.1", "minecraft": "~26.3", "java": ">=25", "fabric-api": "*" }
+}
